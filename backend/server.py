@@ -1,23 +1,19 @@
 """
 Silicon EDA Backend - FastAPI wrapper around KLayout tools.
-Runs on EC2 alongside KLayout. The MCP server on Manufact Cloud calls this.
+Runs alongside KLayout. The MCP server on Manufact Cloud calls this.
 
 Usage:
     pip install fastapi uvicorn
     python server.py
-    # Or: uvicorn server:app --host 0.0.0.0 --port 8000
 """
 
 import json
 import os
 import subprocess
-import tempfile
 import base64
-from pathlib import Path
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-from typing import Any, Optional
+from typing import Optional
 
 app = FastAPI(title="Silicon EDA Backend", version="1.0.0")
 
@@ -28,11 +24,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-KLAYOUT_BIN = os.environ.get("KLAYOUT_BIN", "klayout")
+KLAYOUT_BIN = os.environ.get("KLAYOUT_BIN", "/Applications/KLayout/klayout.app/Contents/MacOS/klayout")
 WORK_DIR = os.environ.get("WORK_DIR", "/tmp/silicon-eda")
 os.makedirs(WORK_DIR, exist_ok=True)
 
-# Track the currently loaded layout
 _current_layout: Optional[str] = None
 
 
@@ -41,7 +36,9 @@ def run_klayout_script(script: str) -> dict:
     script_path = os.path.join(WORK_DIR, "tool_script.py")
     output_path = os.path.join(WORK_DIR, "tool_output.json")
 
-    # Wrap script to write JSON output
+    if os.path.exists(output_path):
+        os.remove(output_path)
+
     wrapped = f"""
 import json
 import sys
@@ -61,11 +58,11 @@ except Exception as e:
     try:
         result = subprocess.run(
             [KLAYOUT_BIN, "-b", "-r", script_path],
-            capture_output=True, text=True, timeout=60,
+            capture_output=True, text=True, timeout=120,
             cwd=WORK_DIR,
         )
     except subprocess.TimeoutExpired:
-        return {"error": "KLayout script timed out (60s)"}
+        return {"error": "KLayout script timed out (120s)"}
     except FileNotFoundError:
         return {"error": f"KLayout not found at {KLAYOUT_BIN}"}
 
@@ -85,10 +82,22 @@ def _indent(text: str, spaces: int) -> str:
     return "\n".join(prefix + line for line in text.splitlines())
 
 
-class ToolRequest(BaseModel):
-    """Generic tool request body."""
-    class Config:
-        extra = "allow"
+# Helper KLayout snippet to find a cell robustly (handles multi-top-cell layouts)
+FIND_CELL_SNIPPET = """
+def _find_cell(layout, name=""):
+    if name:
+        for c in layout.each_cell():
+            if c.name == name:
+                return c
+    try:
+        return layout.top_cell()
+    except Exception:
+        best = None
+        for c in layout.each_cell():
+            if best is None or c.bbox().area() > best.bbox().area():
+                best = c
+        return best
+"""
 
 
 @app.get("/health")
@@ -104,17 +113,20 @@ def tool_load_gds(req: dict):
 
     global _current_layout
     _current_layout = path
+    work = WORK_DIR
 
     script = f"""
 import pya
 import json
 import base64
 
+{FIND_CELL_SNIPPET}
+
 layout = pya.Layout()
 layout.read("{path}")
-top_cell = layout.top_cell()
-cell_name = top_cell.name if top_cell else "unknown"
-cells = layout.cells()
+cell = _find_cell(layout)
+cell_name = cell.name if cell else "unknown"
+
 num_cells = 0
 for c in layout.each_cell():
     num_cells += 1
@@ -124,13 +136,12 @@ for li in layout.layer_indices():
     info = layout.get_info(li)
     layers.append((info.layer, info.datatype))
 
-# Try to get screenshot
 screenshot_b64 = ""
 try:
     view = pya.LayoutView()
     view.show_layout(layout, True)
     view.zoom_fit()
-    img_path = "{WORK_DIR}/screenshot.png"
+    img_path = "{work}/screenshot.png"
     view.save_image(img_path, 800, 600)
     with open(img_path, "rb") as img_f:
         screenshot_b64 = base64.b64encode(img_f.read()).decode("ascii")
@@ -146,11 +157,10 @@ result = {{
     "bbox": None,
 }}
 
-with open("{output_path}", "w") as f:
+with open(_output_path, "w") as f:
     json.dump(result, f)
 """
-    output_path = os.path.join(WORK_DIR, "tool_output.json")
-    return run_klayout_script(script.replace("{output_path}", output_path))
+    return run_klayout_script(script)
 
 
 @app.post("/tools/screenshot")
@@ -162,36 +172,30 @@ def tool_screenshot(req: dict):
     width = req.get("width", 800)
     height = req.get("height", 600)
     cell_name = req.get("cell_name", "")
-    output_path = os.path.join(WORK_DIR, "tool_output.json")
+    work = WORK_DIR
 
     script = f"""
 import pya
 import json
 import base64
 
+{FIND_CELL_SNIPPET}
+
 layout = pya.Layout()
 layout.read("{gds_path}")
-
-cell = None
-if "{cell_name}":
-    for c in layout.each_cell():
-        if c.name == "{cell_name}":
-            cell = c
-            break
-if cell is None:
-    cell = layout.top_cell()
+cell = _find_cell(layout, "{cell_name}")
 
 screenshot_b64 = ""
 try:
     view = pya.LayoutView()
-    ci = view.show_layout(layout, True)
+    view.show_layout(layout, True)
     view.zoom_fit()
-    img_path = "{WORK_DIR}/screenshot.png"
+    img_path = "{work}/screenshot.png"
     view.save_image(img_path, {width}, {height})
     with open(img_path, "rb") as img_f:
         screenshot_b64 = base64.b64encode(img_f.read()).decode("ascii")
-except Exception as e:
-    screenshot_b64 = ""
+except Exception:
+    pass
 
 layers_count = 0
 for li in layout.layer_indices():
@@ -207,7 +211,7 @@ result = {{
              bbox.right * layout.dbu, bbox.top * layout.dbu] if bbox else None,
 }}
 
-with open("{output_path}", "w") as f:
+with open(_output_path, "w") as f:
     json.dump(result, f)
 """
     return run_klayout_script(script)
@@ -221,24 +225,24 @@ def tool_draw_shapes(req: dict):
 
     layer = req.get("layer", "met1")
     shapes = req.get("shapes", [])
-    output_path = os.path.join(WORK_DIR, "tool_output.json")
-
     shapes_json = json.dumps(shapes)
+    work = WORK_DIR
 
     script = f"""
 import pya
 import json
 import base64
 
+{FIND_CELL_SNIPPET}
+
 layout = pya.Layout()
 layout.read("{gds_path}")
-cell = layout.top_cell()
+cell = _find_cell(layout)
 dbu = layout.dbu
 
-# Layer mapping for sky130
 LAYERS = {{
     "diff": (65, 20), "poly": (66, 20), "nwell": (64, 20),
-    "li1": (67, 20), "li": (67, 20), "licon": (66, 44), "licon1": (66, 44),
+    "li1": (67, 20), "li": (67, 20), "licon": (66, 44),
     "mcon": (67, 44), "met1": (68, 20), "via": (68, 44), "via1": (68, 44),
     "met2": (69, 20), "via2": (69, 44), "met3": (70, 20),
     "via3": (70, 44), "met4": (71, 20), "via4": (71, 44), "met5": (72, 20),
@@ -249,7 +253,7 @@ layer_key = "{layer}"
 if layer_key in LAYERS:
     ln, dt = LAYERS[layer_key]
 else:
-    ln, dt = 68, 20  # default met1
+    ln, dt = 68, 20
 
 li = layout.layer(ln, dt)
 shapes_data = json.loads('{shapes_json}')
@@ -277,13 +281,12 @@ for s in shapes_data:
 
 layout.write("{gds_path}")
 
-# Screenshot
 screenshot_b64 = ""
 try:
     view = pya.LayoutView()
     view.show_layout(layout, True)
     view.zoom_fit()
-    img_path = "{WORK_DIR}/screenshot.png"
+    img_path = "{work}/screenshot.png"
     view.save_image(img_path, 800, 600)
     with open(img_path, "rb") as img_f:
         screenshot_b64 = base64.b64encode(img_f.read()).decode("ascii")
@@ -300,7 +303,7 @@ result = {{
     "bbox": [bbox.left * dbu, bbox.bottom * dbu, bbox.right * dbu, bbox.top * dbu] if bbox else None,
 }}
 
-with open("{output_path}", "w") as f:
+with open(_output_path, "w") as f:
     json.dump(result, f)
 """
     return run_klayout_script(script)
@@ -312,17 +315,19 @@ def tool_drc_check(req: dict):
     if not gds_path:
         return {"error": "No layout loaded. Use load-gds first."}
 
-    output_path = os.path.join(WORK_DIR, "tool_output.json")
     rules_filter = req.get("rules_filter", "")
+    work = WORK_DIR
 
     script = f"""
 import pya
 import json
 import base64
 
+{FIND_CELL_SNIPPET}
+
 layout = pya.Layout()
 layout.read("{gds_path}")
-cell = layout.top_cell()
+cell = _find_cell(layout)
 dbu = layout.dbu
 
 LAYERS = {{
@@ -376,38 +381,38 @@ for rule_id, rule in RULES.items():
     if rule["check"] == "width":
         errs = region.width_check(min_val_dbu)
         for ep in errs:
-            p1 = ep.p1
+            e1 = ep.first
+            e2 = ep.second
             violations.append({{
                 "rule_id": rule_id,
                 "layer": layer_key,
                 "message": "Width violation",
-                "value": round(ep.distance * dbu, 4),
+                "value": round(ep.distance() * dbu, 4),
                 "required": rule["value"],
-                "bbox": [p1.x * dbu, p1.y * dbu, ep.p2.x * dbu, ep.p2.y * dbu],
+                "bbox": [e1.p1.x * dbu, e1.p1.y * dbu, e2.p2.x * dbu, e2.p2.y * dbu],
             }})
     elif rule["check"] == "space":
         errs = region.space_check(min_val_dbu)
         for ep in errs:
-            p1 = ep.p1
+            e1 = ep.first
+            e2 = ep.second
             violations.append({{
                 "rule_id": rule_id,
                 "layer": layer_key,
                 "message": "Spacing violation",
-                "value": round(ep.distance * dbu, 4),
+                "value": round(ep.distance() * dbu, 4),
                 "required": rule["value"],
-                "bbox": [p1.x * dbu, p1.y * dbu, ep.p2.x * dbu, ep.p2.y * dbu],
+                "bbox": [e1.p1.x * dbu, e1.p1.y * dbu, e2.p2.x * dbu, e2.p2.y * dbu],
             }})
 
-# Limit violations
 violations = violations[:100]
 
-# Screenshot with violations
 screenshot_b64 = ""
 try:
     view = pya.LayoutView()
     view.show_layout(layout, True)
     view.zoom_fit()
-    img_path = "{WORK_DIR}/drc_screenshot.png"
+    img_path = "{work}/drc_screenshot.png"
     view.save_image(img_path, 800, 600)
     with open(img_path, "rb") as img_f:
         screenshot_b64 = base64.b64encode(img_f.read()).decode("ascii")
@@ -423,7 +428,7 @@ result = {{
     "screenshot_base64": screenshot_b64,
 }}
 
-with open("{output_path}", "w") as f:
+with open(_output_path, "w") as f:
     json.dump(result, f)
 """
     return run_klayout_script(script)
@@ -434,7 +439,7 @@ def tool_lvs_debug(req: dict):
     return {
         "success": True,
         "mismatches": {"circuits": [], "nets": [], "devices": []},
-        "note": "LVS requires a loaded LVS database. Load one via KLayout GUI or provide a report path.",
+        "note": "LVS requires a loaded LVS database.",
     }
 
 
